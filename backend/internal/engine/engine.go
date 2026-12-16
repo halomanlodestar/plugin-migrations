@@ -24,6 +24,33 @@ type Engine interface {
 	Controller(baseURL string) Controller
 }
 
+// TargetInstance identifies the OpenEverest target whose connection an engine
+// may temporarily replace. It never carries credentials.
+type TargetInstance struct {
+	Provider  string
+	Namespace string
+	Name      string
+}
+
+// TargetCredentialProvisioner is implemented by engines that need a
+// migration-scoped target identity instead of the provider's connection user.
+// Provision runs before a worker is created; Cleanup must be idempotent.
+type TargetCredentialProvisioner interface {
+	TargetCredentialsEnabled() bool
+	ProvisionTargetConnection(
+		ctx context.Context,
+		migrationID string,
+		target TargetInstance,
+		connection Connection,
+	) (Connection, error)
+	CleanupTargetConnection(
+		ctx context.Context,
+		migrationID string,
+		target TargetInstance,
+		connection Connection,
+	) error
+}
+
 // Controller drives a running worker. Methods map onto the shared lifecycle;
 // engine-specific rules (e.g. how to resume a failed run) stay inside the engine.
 type Controller interface {

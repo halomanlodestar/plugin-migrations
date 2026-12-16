@@ -338,6 +338,47 @@ func TestReconcileRetiresWorkerAndRetriesWithoutLosingCompletion(t *testing.T) {
 	}
 }
 
+func TestDeleteCompletedPCSMAfterTargetReuseCleansOnlyOldIdentity(t *testing.T) {
+	h := newHarnessForEngine(t, pcsm.ID)
+	ctx := context.Background()
+	request := externalRequest()
+	request.Engine = pcsm.ID
+	first, err := h.service.Create(ctx, "jwt", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.service.Reconcile(ctx)
+	h.controller.status = completedObservation().status
+	h.service.Reconcile(ctx)
+
+	second, err := h.service.Create(ctx, "jwt", request)
+	if err != nil {
+		t.Fatalf("reuse completed target: %v", err)
+	}
+	h.engine.teardown = &teardownController{fakeController: h.controller, err: errors.New("retired worker unavailable")}
+	h.engine.cleanupErr = errors.New("target unavailable")
+	if err := h.service.Delete(ctx, "jwt", first.ID, false); KindOf(err) != KindUnavailable {
+		t.Fatalf("scoped identity cleanup failure: %v", err)
+	}
+	if _, err := h.store.Get(ctx, first.ID); err != nil {
+		t.Fatalf("record lost before identity cleanup could be retried: %v", err)
+	}
+
+	h.engine.cleanupErr = nil
+	if err := h.service.Delete(ctx, "jwt", first.ID, false); err != nil {
+		t.Fatalf("delete archived migration: %v", err)
+	}
+	if h.engine.teardown.calls != 0 || h.engine.cleanupCalls != 2 || h.engine.cleanedID != first.ID {
+		t.Fatalf("worker teardown calls=%d, identity cleanup calls=%d, cleaned identity=%s", h.engine.teardown.calls, h.engine.cleanupCalls, h.engine.cleanedID)
+	}
+	if _, err := h.store.Get(ctx, first.ID); KindOf(err) != KindNotFound {
+		t.Fatalf("archived record remains: %v", err)
+	}
+	if _, err := h.store.Get(ctx, second.ID); err != nil {
+		t.Fatalf("replacement record lost: %v", err)
+	}
+}
+
 func TestCompletedNonPCSMWorkerRemainsAvailableForTeardown(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()

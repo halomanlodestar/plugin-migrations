@@ -159,7 +159,7 @@ Then open **Migrations** in the OpenEverest sidebar.
 
 | Parameter | Description | Default |
 | --- | --- | --- |
-| `engines.pcsm.enabled` | Enable the MongoDB (PCSM) engine | `true` |
+| `engines.pcsm.enabled` | Enable the MongoDB (PCSM) engine; also grants the backend `get` on Secrets cluster-wide so it can provision a scoped PCSM target user from the PSMDB operator's user-admin credential | `true` |
 | `engines.pcsm.image.*` | PCSM worker image | `percona/percona-clustersync-mongodb:1.0.0` |
 | `engines.postgres-logical.enabled` | Enable the PostgreSQL logical replication engine | `true` |
 | `engines.postgres-logical.image.*` | PostgreSQL worker image | `ghcr.io/openeverest/plugin-migrations-postgres-logical` (chart version) |
@@ -192,9 +192,14 @@ Then open **Migrations** in the OpenEverest sidebar.
   completion and its worker has shut down. Completed PCSM history stays
   visible. In other cases, delete the previous migration before starting a new
   one.
-- The target's connection user (PSMDB `databaseAdmin`) must have the
-  privileges PCSM needs. Sharded targets are not validated yet; see the open
-  questions in [docs/architecture.md](docs/architecture.md) (§11).
+- For an OpenEverest `percona-server-mongodb` target, the plugin creates a
+  unique MongoDB user for the migration with `restore`, `clusterMonitor`,
+  `clusterManager` and `readWriteAnyDatabase`. The worker never receives the
+  operator's system-user credentials. The migration user is removed when the
+  migration record is deleted (or when a create fails after user
+  provisioning). If target-user cleanup cannot be confirmed, the failed
+  record is retained so deletion can retry it; a force delete may leave the
+  user when the worker or target is unreachable.
 - Deleting a migration does not remove PCSM's bookkeeping database from the
   target.
 

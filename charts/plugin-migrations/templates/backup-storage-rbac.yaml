@@ -1,11 +1,12 @@
 {{- /*
-Engines that stage data in an OpenEverest BackupStorage need its credentials,
-which the OpenEverest API does not return. The backend reads the storage with
-the caller's JWT (proving access) and then only the Secrets that storage names
-(credentials and, with tls.ca, the CA bundle).
+Engines that need provider-owned credentials read only the Secret associated
+with a caller-authorized resource. SQL Server reads the selected BackupStorage
+credentials. PCSM reads the target PSMDB user-admin Secret to create and remove
+a migration-scoped MongoDB user.
 */}}
 {{- $mssql := index .Values.engines "mssql-log-shipping" | default dict }}
-{{- if $mssql.enabled }}
+{{- $pcsm := index .Values.engines "pcsm" | default dict }}
+{{- if or $mssql.enabled $pcsm.enabled }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

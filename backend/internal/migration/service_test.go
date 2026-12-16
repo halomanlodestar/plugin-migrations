@@ -245,19 +245,34 @@ func (c *teardownController) Teardown(context.Context) error {
 }
 
 type fakeEngine struct {
-	id         string
-	controller engine.Controller
-	prepareErr error
+	id           string
+	controller   engine.Controller
+	prepareErr   error
+	prepareErrAt int
+	prepareCalls int
 	// needsStorage makes the engine require a backup storage.
 	needsStorage bool
 	prepared     engine.PrepareInput
 	// teardown, when set, makes the controller an engine.Teardowner.
 	teardown *teardownController
+	// target credentials exercise the optional engine provisioner lifecycle.
+	scopedTarget   bool
+	provisionErr   error
+	cleanupErr     error
+	provisionCalls int
+	cleanupCalls   int
+	cleanedID      string
+	cleanedConn    engine.Connection
 }
 
-func (e *fakeEngine) ID() string { return e.id }
+func (e *fakeEngine) ID() string {
+	if e.id != "" {
+		return e.id
+	}
+	return "fake"
+}
 func (e *fakeEngine) Describe() engine.Descriptor {
-	return engine.Descriptor{ID: e.id, SourceDatabaseTypes: []string{"mongodb"}, TargetDatabaseTypes: []string{"mongodb"}, TargetProviders: []string{"psmdb"}, CanPause: true,
+	return engine.Descriptor{ID: e.ID(), SourceDatabaseTypes: []string{"mongodb"}, TargetDatabaseTypes: []string{"mongodb"}, TargetProviders: []string{"psmdb"}, CanPause: true,
 		RequiresBackupStorage: e.needsStorage}
 }
 func (e *fakeEngine) Supports(source, target engine.EndpointInfo) bool {
@@ -265,7 +280,9 @@ func (e *fakeEngine) Supports(source, target engine.EndpointInfo) bool {
 }
 func (e *fakeEngine) Prepare(input engine.PrepareInput) (engine.Prepared, error) {
 	e.prepared = input
-	if e.prepareErr != nil {
+	e.prepareCalls++
+	if (e.prepareErr != nil && e.prepareErrAt == 0) ||
+		(e.prepareErr != nil && e.prepareErrAt == e.prepareCalls) {
 		return engine.Prepared{}, e.prepareErr
 	}
 	return engine.Prepared{
@@ -279,6 +296,37 @@ func (e *fakeEngine) Controller(string) engine.Controller {
 		return e.teardown
 	}
 	return e.controller
+}
+
+func (e *fakeEngine) TargetCredentialsEnabled() bool {
+	return e.scopedTarget
+}
+
+func (e *fakeEngine) ProvisionTargetConnection(
+	_ context.Context,
+	migrationID string,
+	_ engine.TargetInstance,
+	connection engine.Connection,
+) (engine.Connection, error) {
+	e.provisionCalls++
+	if e.provisionErr != nil {
+		return engine.Connection{}, e.provisionErr
+	}
+	connection.Username = "migration-" + migrationID
+	connection.Password = "migration-password"
+	return connection, nil
+}
+
+func (e *fakeEngine) CleanupTargetConnection(
+	_ context.Context,
+	migrationID string,
+	_ engine.TargetInstance,
+	connection engine.Connection,
+) error {
+	e.cleanupCalls++
+	e.cleanedID = migrationID
+	e.cleanedConn = connection
+	return e.cleanupErr
 }
 
 type harness struct {
@@ -298,7 +346,7 @@ func newHarness(t *testing.T) *harness {
 func newHarnessForEngine(t *testing.T, engineID string) *harness {
 	t.Helper()
 	controller := &fakeController{status: engine.Status{Phase: engine.PhaseStarting, Idle: true}}
-	fake := &fakeEngine{id: engineID, controller: controller}
+	fake := &fakeEngine{id: engineID, controller: controller, scopedTarget: true}
 	registry, err := engine.NewRegistry(engine.Registration{Engine: fake, Runner: engine.RunnerConfig{Image: "img:1", ImagePullPolicy: "IfNotPresent"}})
 	if err != nil {
 		t.Fatal(err)
@@ -352,6 +400,84 @@ func TestCreateExternalSource(t *testing.T) {
 	if string(h.workloads.applied["mig-1"].SecretData["source"]) != "mongodb://app:s3cret@db1:27017" {
 		t.Fatal("worker did not receive the source connection")
 	}
+}
+
+func TestCreateUsesScopedTargetConnection(t *testing.T) {
+	h := newHarness(t)
+	if _, err := h.service.Create(context.Background(), "jwt", externalRequest()); err != nil {
+		t.Fatal(err)
+	}
+	connection := h.engine.prepared.TargetConn
+	if h.engine.provisionCalls != 1 || connection.Username != "migration-mig-1" ||
+		connection.Password != "migration-password" {
+		t.Fatalf("target identity = %q/%q, provision calls=%d", connection.Username, connection.Password, h.engine.provisionCalls)
+	}
+}
+
+func TestCreateCleansScopedTargetConnectionAfterFailures(t *testing.T) {
+	t.Run("provision", func(t *testing.T) {
+		h := newHarness(t)
+		h.engine.provisionErr = errors.New("cannot create user")
+		if _, err := h.service.Create(context.Background(), "jwt", externalRequest()); KindOf(err) != KindUnavailable {
+			t.Fatalf("error = %v", err)
+		}
+		if h.engine.cleanupCalls != 1 {
+			t.Fatalf("cleanup calls = %d", h.engine.cleanupCalls)
+		}
+		if h.engine.cleanedConn.URI != h.everest.connections["shop/orders"].URI {
+			t.Fatalf("cleanup connection = %q", h.engine.cleanedConn.URI)
+		}
+		if _, err := h.store.Get(context.Background(), "mig-1"); KindOf(err) != KindNotFound {
+			t.Fatalf("record should be rolled back: %v", err)
+		}
+	})
+	t.Run("uncertain provision", func(t *testing.T) {
+		h := newHarness(t)
+		h.engine.provisionErr = errors.New("connection lost")
+		h.engine.cleanupErr = errors.New("cleanup unavailable")
+		if _, err := h.service.Create(context.Background(), "jwt", externalRequest()); KindOf(err) != KindUnavailable {
+			t.Fatalf("error = %v", err)
+		}
+		record, err := h.store.Get(context.Background(), "mig-1")
+		if err != nil || record.ID != "mig-1" {
+			t.Fatalf("cleanup record must remain: %v, %+v", err, record)
+		}
+		views, err := h.service.List(context.Background(), "jwt")
+		if err != nil || len(views) != 1 || views[0].Phase != engine.PhaseFailed {
+			t.Fatalf("retained migration = %+v, %v", views, err)
+		}
+	})
+	t.Run("first prepare", func(t *testing.T) {
+		h := newHarness(t)
+		h.engine.prepareErr = errors.New("invalid options")
+		if _, err := h.service.Create(context.Background(), "jwt", externalRequest()); err == nil {
+			t.Fatal("expected prepare error")
+		}
+		if h.engine.provisionCalls != 0 || h.engine.cleanupCalls != 0 {
+			t.Fatalf("provision/cleanup calls = %d/%d", h.engine.provisionCalls, h.engine.cleanupCalls)
+		}
+	})
+	t.Run("second prepare", func(t *testing.T) {
+		h := newHarness(t)
+		h.engine.prepareErrAt = 2
+		h.engine.prepareErr = errors.New("invalid worker")
+		if _, err := h.service.Create(context.Background(), "jwt", externalRequest()); err == nil {
+			t.Fatal("expected prepare error")
+		}
+		if h.engine.cleanupCalls != 1 {
+			t.Fatalf("cleanup calls = %d", h.engine.cleanupCalls)
+		}
+	})
+	t.Run("worker", func(t *testing.T) {
+		h := newHarness(t)
+		h.workloads.applyErr = errors.New("cannot create deployment")
+		if _, err := h.service.Create(context.Background(), "jwt", externalRequest()); KindOf(err) != KindUnavailable {
+			t.Fatalf("error = %v", err)
+		}
+		if h.engine.cleanupCalls != 1 {
+			t.Fatalf("cleanup calls = %d", h.engine.cleanupCalls)
+		}
+	})
 }
 
 func TestCreateValidation(t *testing.T) {
@@ -708,8 +834,90 @@ func TestActAndDeleteRequireReadConnection(t *testing.T) {
 	}
 }
 
+func TestDeleteCleansScopedTargetConnection(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.service.Delete(ctx, "jwt", "mig-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if h.engine.cleanupCalls != 1 {
+		t.Fatalf("cleanup calls = %d", h.engine.cleanupCalls)
+	}
+
+	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
+		t.Fatal(err)
+	}
+	h.engine.cleanupErr = errors.New("target unreachable")
+	if err := h.service.Delete(ctx, "jwt", "mig-2", false); KindOf(err) != KindUnavailable {
+		t.Fatalf("delete error = %v", err)
+	}
+	if err := h.service.Delete(ctx, "jwt", "mig-2", true); err != nil {
+		t.Fatalf("force delete: %v", err)
+	}
+}
+
+func TestDeleteCleansScopedTargetConnectionWhenEngineDisabled(t *testing.T) {
+	h := newHarness(t)
+	other := &fakeEngine{id: "other", controller: &fakeController{}}
+	registry, err := engine.NewRegistry(engine.Registration{
+		Engine: other,
+		Runner: engine.RunnerConfig{Image: "other:1", ImagePullPolicy: "IfNotPresent"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(registry, h.store, h.workloads, h.everest, h.secrets, h.engine)
+	record, err := h.store.Create(context.Background(), Record{
+		ID: "mig-disabled", Engine: "fake",
+		Target: Endpoint{
+			Type: EndpointInstance, K8sCluster: "main", Namespace: "shop",
+			Name: "orders", Provider: "psmdb", DatabaseType: "mongodb",
+		},
+		CreatedAt: time.Now(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Delete(context.Background(), "jwt", record.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if h.engine.cleanupCalls != 1 {
+		t.Fatalf("cleanup calls = %d", h.engine.cleanupCalls)
+	}
+}
+
+func TestDeleteQuiescesScopedTargetBeforeCleanup(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	h.engine.teardown = &teardownController{fakeController: h.controller}
+	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.service.Delete(ctx, "jwt", "mig-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if h.engine.teardown.calls != 1 || h.engine.cleanupCalls != 1 {
+		t.Fatalf("teardown/cleanup calls = %d/%d", h.engine.teardown.calls, h.engine.cleanupCalls)
+	}
+
+	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
+		t.Fatal(err)
+	}
+	h.engine.teardown.err = errors.New("PCSM still active")
+	if err := h.service.Delete(ctx, "jwt", "mig-2", true); err != nil {
+		t.Fatal(err)
+	}
+	if h.engine.cleanupCalls != 1 {
+		t.Fatalf("forced delete revoked credentials without quiescing: cleanup calls=%d", h.engine.cleanupCalls)
+	}
+}
+
 func TestDeleteTearsDownEngineStateUnlessForced(t *testing.T) {
 	h := newHarness(t)
+	h.engine.scopedTarget = false
 	ctx := context.Background()
 	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
 		t.Fatal(err)
