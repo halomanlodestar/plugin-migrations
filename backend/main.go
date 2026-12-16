@@ -69,6 +69,10 @@ type engineConfig struct {
 }
 
 func engineRegistryFromEnv() (*engine.Registry, error) {
+	return engineRegistryFromEnvWithPCSM(nil)
+}
+
+func engineRegistryFromEnvWithPCSM(pcsmEngine engine.Engine) (*engine.Registry, error) {
 	var configs map[string]engineConfig
 	if err := decodeJSONEnv("ENGINES", &configs); err != nil {
 		return nil, err
@@ -90,8 +94,12 @@ func engineRegistryFromEnv() (*engine.Registry, error) {
 		if pullPolicy == "" {
 			pullPolicy = "IfNotPresent"
 		}
+		compiledEngine := constructor()
+		if id == pcsm.ID && pcsmEngine != nil {
+			compiledEngine = pcsmEngine
+		}
 		registrations = append(registrations, engine.Registration{
-			Engine: constructor(),
+			Engine: compiledEngine,
 			Runner: engine.RunnerConfig{Image: config.Image.Repository + ":" + config.Image.Tag, ImagePullPolicy: pullPolicy},
 		})
 	}
@@ -140,10 +148,6 @@ func envOrDefault(key, fallback string) string {
 }
 
 func run() error {
-	registry, err := engineRegistryFromEnv()
-	if err != nil {
-		return fmt.Errorf("initialize engines: %w", err)
-	}
 	workerConfig, err := workerConfigFromEnv()
 	if err != nil {
 		return err
@@ -169,10 +173,21 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("create Kubernetes client: %w", err)
 	}
+	pcsmEngine := pcsm.NewWithTargetUsers(kube.NewMongoTargetUsers(clientset))
+	registry, err := engineRegistryFromEnvWithPCSM(pcsmEngine)
+	if err != nil {
+		return fmt.Errorf("initialize engines: %w", err)
+	}
 
 	everestClient := everest.NewClient(everest.APIURLFromEnv())
-	service := migration.NewService(registry, kube.NewStore(clientset, namespace), kube.NewWorkloads(clientset, namespace, workerConfig), everestClient,
-		kube.NewSecretReader(clientset))
+	service := migration.NewService(
+		registry,
+		kube.NewStore(clientset, namespace),
+		kube.NewWorkloads(clientset, namespace, workerConfig),
+		everestClient,
+		kube.NewSecretReader(clientset),
+		pcsmEngine,
+	)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

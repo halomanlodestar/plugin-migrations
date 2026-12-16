@@ -76,7 +76,7 @@ Backend layers (Go, `backend/internal/...`):
 | Package | Responsibility | Knows about |
 | --- | --- | --- |
 | `engine` | Technology-agnostic contracts: `Engine`, `Controller`, `WorkerSpec`, `Status`, `Phase`; engine registry. | Nothing else |
-| `engine/pcsm` | MongoDB engine: option validation, worker spec (image, env, secrets), PCSM HTTP client, and mapping PCSM state to `engine.Status`. | `engine` |
+| `engine/pcsm` | MongoDB engine: option validation, migration-scoped target identity lifecycle, worker spec (image, env, secrets), PCSM HTTP client, and mapping PCSM state to `engine.Status`. | `engine` |
 | `engine/agentclient` | HTTP client for the agents in `workers/` (one API: status, start, pause, resume, cutover, teardown) and the mapping of agent states to `engine.Status`. | `engine` |
 | `engine/postgreslogical` | PostgreSQL engine: option validation, worker spec (source/target URIs, the conninfo the target uses to subscribe), teardown. | `engine`, `engine/agentclient` |
 | `engine/mysqlreplication` | MySQL and MariaDB engines (one worker image, `FLAVOR` env): option validation, worker spec (source/target URIs normalized to `ssl-mode`, CA files; provider-mariadb admin connections), teardown. | `engine`, `engine/agentclient` |
@@ -85,7 +85,7 @@ Backend layers (Go, `backend/internal/...`):
 | `engine/tidbdm` | MySQL → TiDB engine: option validation, worker spec (source/target URIs, CA files, the worker volume for DM's dump and state), teardown. | `engine`, `engine/agentclient`, `engine/mysqluri` |
 | `engine/mysqluri` | MySQL connection URIs shared by `mysqlreplication` and `tidbdm`: parsing, `tls`/`ssl-mode` normalization, the worker URI and CA files. | `engine` |
 | `migration` | Domain service: create/list/get/act/delete, authorization, endpoint and backup storage resolution, allowed actions, background reconciler. | `engine`, `Store`/`Workloads`/`Everest`/`Secrets` interfaces |
-| `kube` | ConfigMap-backed record store plus the worker objects (Secret/Deployment/Service, and a PVC for engines that ask for a volume) owned by the record; reads a BackupStorage's credentials Secret. | Kubernetes, `migration` types |
+| `kube` | ConfigMap-backed record store plus the worker objects (Secret/Deployment/Service, and a PVC for engines that ask for a volume) owned by the record; reads provider-owned credential Secrets and provisions the PCSM target identity. | Kubernetes, MongoDB driver, `migration` types |
 | `everest` | OpenEverest API client using the caller's JWT (instances, access check, connection details, backup storages). | HTTP |
 | `api` | HTTP handlers, request decoding, error mapping. | `migration` |
 
@@ -301,7 +301,13 @@ it later (for GitOps) without changing the domain service.
    4. Reject a target that already has a migration record, whatever its phase,
       or a worker pod still shutting down (see §11, "One migration per
       target"). Users delete the previous migration first.
-   5. `engine.Prepare`, then create the ConfigMap and the owned Secret,
+   5. For PCSM, use the target PSMDB operator's `userAdmin` Secret to create a
+      unique MongoDB user (`oe-migration-<id>`) with `restore`,
+      `clusterMonitor`, `clusterManager`, and `readWriteAnyDatabase`. Replace
+      only the target worker URI credentials; the system-user password never
+      leaves the backend. This supports sharded targets without mutating the
+      operator's `clusterAdmin` or the provider's `databaseAdmin`.
+   6. `engine.Prepare`, then create the ConfigMap and the owned Secret,
       Deployment and Service. Engines can add a one-shot **bootstrap** Job;
       the Deployment then starts at zero replicas and the reconciler scales it
       to one after the Job succeeds, so worker restarts never re-run it. PCSM
@@ -320,11 +326,16 @@ it later (for GitOps) without changing the domain service.
    replication channel and the `openeverest_migration` databases; SQL
    Server: drop the S3 credentials, the bucket's objects and the state
    tables; TiDB: remove DM's task and source, DM's checkpoints and the
-   heartbeat databases). A failed teardown
+   heartbeat databases; PCSM: pause active replication before removing its
+   target user). A failed teardown
    returns 502 and keeps the record, so nothing is left retaining WAL
-   silently; `?force=true` skips it when the source no longer exists. Then
-   delete the ConfigMap. The worker stops and data already written to the
-   target is kept.
+   silently; `?force=true` skips it when the source no longer exists. Remove
+   the migration-scoped target identity, then delete the ConfigMap. The worker
+   stops and data already written to the target is kept. A create that fails
+   after target-user provisioning follows the same cleanup path.
+   If cleanup cannot be confirmed, the failed record is retained so delete can
+   retry it. Force deletion may leave the MongoDB user only when the target is
+   unreachable or PCSM cannot first be confirmed quiescent.
 
 ## 7. Security
 
@@ -340,10 +351,13 @@ it later (for GitOps) without changing the domain service.
 - The backend ServiceAccount is limited to ConfigMaps, Secrets, Services,
   PersistentVolumeClaims, Deployments, bootstrap Jobs and listing Pods in the
   workload namespace.
-  When `mssql-log-shipping` is enabled it may also `get` Secrets in any
-  namespace (a ClusterRole), to read the credentials of the BackupStorage a
-  user picked after the OpenEverest API confirmed the user can read that
-  storage. The credentials go only into the migration's Secret.
+  When `mssql-log-shipping` or PCSM is enabled it may also `get` Secrets in any
+  namespace (a ClusterRole). SQL Server reads the credentials of the
+  BackupStorage a user picked after the OpenEverest API confirmed access.
+  PCSM reads only the target's provider-owned PSMDB `userAdmin` Secret; that
+  system-user credential creates and removes the migration user and is never
+  put in a worker Secret. The migration user's credential is copied only into
+  the migration's owned Secret.
 - Workers run as non-root with a restricted security context. A
   NetworkPolicy can restrict worker ingress to the plugin backend (roadmap).
 
@@ -723,7 +737,8 @@ them through dm-master's HTTP gateway (`dmctl` only for the precheck):
 ## 10. Helm
 
 - `engines.pcsm.enabled` and `engines.pcsm.image`
-  (`percona/percona-clustersync-mongodb:1.0.0`).
+  (`percona/percona-clustersync-mongodb:1.0.0`). Enabling it adds the
+  provider-credential ClusterRole described in §7.
 - `engines.postgres-logical.enabled` and `engines.postgres-logical.image`
   (`ghcr.io/openeverest/plugin-migrations-postgres-logical`, released with
   the plugin).
@@ -752,56 +767,51 @@ them through dm-master's HTTP gateway (`dmctl` only for the precheck):
 
 ## 11. Open questions and risks
 
-1. **Target privileges.** The PSMDB connection secret uses `databaseAdmin`
-   (`readWriteAnyDatabase`, `dbAdminAnyDatabase`, `backup`, `restore`,
-   `clusterMonitor`). PCSM on a **sharded** target may also need
-   `clusterManager`. Validate this, and either add a preflight check or ask the
-   provider for a dedicated migration user.
-2. **PCSM state in the target.** PCSM writes its checkpoints and HA membership
+1. **PCSM state in the target.** PCSM writes its checkpoints and HA membership
    to the target. Deleting a migration does not clean them up; the next
    migration to the same target clears them in its bootstrap (`pcsm reset`).
-3. **Network reachability.** External sources must be reachable from the worker
+2. **Network reachability.** External sources must be reachable from the worker
    pod. Add a connectivity preflight (a short-lived Job running `ping`) before
    the worker is created.
-4. **RBAC for actions.** OpenEverest has no plugin-facing "can update instance"
+3. **RBAC for actions.** OpenEverest has no plugin-facing "can update instance"
    check. v0.1 uses `read-connection` as the gate for mutations.
-5. **One migration per target.** PCSM keeps a single lease and checkpoint per
+4. **One migration per target.** PCSM keeps a single lease and checkpoint per
    target, and `pcsm reset` is only safe while no worker runs against it. A
    completed migration's worker keeps running until its record is deleted, so
    the backend rejects a new migration while the target has any migration
    record or a worker pod that is still shutting down.
-6. **PostgreSQL WAL retention.** The source slot retains WAL while a migration
+5. **PostgreSQL WAL retention.** The source slot retains WAL while a migration
    runs or is paused. Delete tears it down; a forced delete leaves it for the
    user. A status warning or a `max_slot_wal_keep_size` check would help.
-7. **PostgreSQL reachability.** The subscription connects from the **target
+6. **PostgreSQL reachability.** The subscription connects from the **target
    instance's** pods, not from the worker. A worker-only connectivity check
    does not prove the target can reach the source.
-8. **PostgreSQL schema changes.** DDL is not replicated; the user must freeze
+7. **PostgreSQL schema changes.** DDL is not replicated; the user must freeze
    it until cutover. Operator-managed schemas (`pgbouncer`) differ between
    providers and are excluded by a fixed list.
-9. **MySQL binary log retention.** Unlike a PostgreSQL slot, a replication
+8. **MySQL binary log retention.** Unlike a PostgreSQL slot, a replication
    channel does not make the source keep its binary logs. If the copy or a
    pause outlasts the source's retention, the channel fails with error 1236
    and the migration must be created again. A preflight warning based on
    `binlog_expire_logs_seconds` (RDS: binlog retention hours) would help.
-10. **MySQL channel placement on PXC.** The channel and the copy's
+9. **MySQL channel placement on PXC.** The channel and the copy's
     `gtid_purged` live on one node. A restarted node keeps them and the worker
     restarts the channel; a node rebuilt by SST loses them, and the migration
     fails. Appending `gtid_purged` on every node, or the operator's
     `replicationChannels` (which also moves the channel when the primary
     changes), would let the channel follow the primary; the latter needs
     provider support.
-11. **MySQL filters and non-table DDL.** Table filters do not match statements
+10. **MySQL filters and non-table DDL.** Table filters do not match statements
     that touch no table (`CREATE PROCEDURE other.p`). The worker skips such a
     transaction when it fails with *Unknown database* for a database that is
     not migrated; any other failure stops the channel and is reported.
     Database filters (`REPLICATE_DO_DB`) are not used: they match DDL by the
     session's default database and would skip qualified DDL silently.
-12. **MySQL targets other than PXC.** provider-percona-server-mysql publishes
+11. **MySQL targets other than PXC.** provider-percona-server-mysql publishes
     no connection URI, which the backend requires, and Group Replication
     primaries change. Supporting it needs a URI from the provider and a plan
     for primary changes.
-13. **MariaDB targets.** The same binary log retention and channel placement
+12. **MariaDB targets.** The same binary log retention and channel placement
     limits apply (a Galera node rebuilt by SST loses `gtid_slave_pos`). On
     Galera, account statements (`CREATE/ALTER/DROP USER`, roles, `GRANT`,
     `REVOKE`) from the source reach the other nodes: `mysql_execute_command`
@@ -813,14 +823,14 @@ them through dm-master's HTTP gateway (`dmctl` only for the precheck):
     Replication-topology targets need the operator to keep a migration
     connection across restarts and switchovers. Grants through roles are not
     seen by the source privilege check (`SHOW GRANTS` of the user only).
-14. **Redis/Valkey: no resume.** RedisShake 4 restarts from a full snapshot
+13. **Redis/Valkey: no resume.** RedisShake 4 restarts from a full snapshot
     after any interruption, and each attempt makes every source shard fork for
     a snapshot; the worker gives up after 5 failed copies in a row. Resuming
     is possible in principle (`PSYNC <replid> <offset>` continues, also across
     a source failover), but applying replayed commands exactly once needs a
     per-slot checkpoint written in the same transaction as the data, which
     RedisShake does not do (cluster targets reject cross-slot transactions).
-15. **Redis/Valkey: stock RedisShake 4.7 limits.** It does not verify server
+14. **Redis/Valkey: stock RedisShake 4.7 limits.** It does not verify server
     certificates (the worker's own checks do), and it cannot copy hashes with
     field expiration between Redis 8 and Valkey 9, so the preflight refuses
     such sources. Both are fixed upstream in tair-opensource/RedisShake#1075
@@ -829,42 +839,42 @@ them through dm-master's HTTP gateway (`dmctl` only for the precheck):
     keys are independent (`MSET`, `MSETNX`, `DEL`, `UNLINK`); others stop the
     migration with a message.
 
-16. **SQL Server: one log chain.** The migration's log backups take the
+15. **SQL Server: one log chain.** The migration's log backups take the
     log records; any other log backup of the database (the operator's
     point-in-time recovery schedule, a maintenance plan) leaves a gap the
     target never gets. The migration detects and refuses it, but cannot
     coexist with it. Reusing those backups (when they are in a storage the
     target can read) would remove the restriction; the operator's PITR
     restore chain code shows the LSN rules.
-17. **SQL Server: availability group targets.** The databases are restored on
+16. **SQL Server: availability group targets.** The databases are restored on
     the primary only. If the primary moves before the cutover, the worker
     copies them again to the new primary (the operator adopts databases only
     on the primary), which repeats the full load. After the cutover the
     secondaries are seeded by the operator, so the group is not redundant
     until seeding ends. Restoring `WITH NORECOVERY` on every replica
     and joining them would avoid that, but needs the operator's cooperation.
-18. **SQL Server: backup storage access.** The plugin reads BackupStorage
+17. **SQL Server: backup storage access.** The plugin reads BackupStorage
     credentials with a cluster-wide `get secrets` permission, because the
     OpenEverest API returns none. An API endpoint for plugins (or a scoped
     token) would remove it. SQL Server always verifies the storage's TLS
     certificate, so a private CA (the storage's `tls.ca`) must be mounted on
     both servers, and `tls.insecureSkipVerify` is refused.
-19. **TiDB: the dump needs disk.** DM has no streaming copy: dumpling writes
+18. **TiDB: the dump needs disk.** DM has no streaming copy: dumpling writes
     the snapshot to the worker's volume, then the load reads it. The volume is
     sized by the user and checked against the source's table sizes. Large
     databases should use DM's physical import (`import-mode: physical`,
     Lightning's local backend), which needs the worker to reach PD and TiKV
     and a sorting directory, or a dump directory on S3 (see the roadmap).
-20. **TiDB: statements TiDB cannot run.** A DDL TiDB cannot parse or apply on
+19. **TiDB: statements TiDB cannot run.** A DDL TiDB cannot parse or apply on
     a migrated table stops DM; the migration cannot get past it without
     `handle-error`, which the UI does not offer. Users must make the source
     compatible and create the migration again. Foreign keys with referential
     actions are refused because DM applies changes with
     `foreign_key_checks=0` (DM 8.5.6+ can enforce them experimentally).
-21. **TiDB: source TLS.** DM either verifies the server (CA and host name) or
+20. **TiDB: source TLS.** DM either verifies the server (CA and host name) or
     connects without TLS, so `ssl-mode=REQUIRED` without a CA is refused and
     `PREFERRED` connects without TLS.
-22. **TiDB: provider connection details.** The backend needs a connection
+21. **TiDB: provider connection details.** The backend needs a connection
     `uri`; provider-tidb publishes it from 0.2.4.
 
 ## 12. Roadmap

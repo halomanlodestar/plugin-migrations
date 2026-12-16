@@ -53,6 +53,8 @@ reconcileInterval: 5s
 # must be enabled. Disabling an engine leaves its existing workers running but
 # makes them unmanageable from the UI until it is re-enabled.
 engines:
+  # Enabling PCSM grants the backend get access to provider-owned Secrets so it
+  # can create and remove a scoped target user from the PSMDB user-admin Secret.
   pcsm:
     enabled: true
     image:

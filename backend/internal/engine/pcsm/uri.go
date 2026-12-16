@@ -52,6 +52,17 @@ func parseMongoURI(raw string) (mongoURI, error) {
 	return mongoURI{scheme: scheme, userinfo: userinfo, hosts: hosts, rest: rest}, nil
 }
 
+// ReplaceMongoCredentials normalizes an OpenEverest MongoDB URI and replaces
+// its user info. It is shared with migration-target user provisioning.
+func ReplaceMongoCredentials(raw, username, password string) (string, error) {
+	uri, err := parseMongoURI(raw)
+	if err != nil {
+		return "", err
+	}
+	uri.userinfo = url.UserPassword(username, password).String()
+	return uri.String(), nil
+}
+
 func (u mongoURI) String() string {
 	var builder strings.Builder
 	builder.WriteString(u.scheme)
