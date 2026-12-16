@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
 	"github.com/openeverest/plugin-migrations/backend/internal/engine"
 	"github.com/openeverest/plugin-migrations/backend/internal/everest"
 )
@@ -24,18 +26,22 @@ const (
 	idRandomLength  = 8
 	// Bounds a single worker call so one stuck worker cannot stall a request.
 	workerCallTimeout = 5 * time.Second
+	// Bounds retries of target-identity cleanup after worker provisioning or
+	// migration actions have already failed.
+	targetIdentityCleanupTimeout = 30 * time.Second
 )
 
 var namePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 
 type Service struct {
-	registry  *engine.Registry
-	store     Store
-	workloads Workloads
-	everest   Everest
-	secrets   Secrets
-	now       func() time.Time
-	newID     func() string
+	registry       *engine.Registry
+	store          Store
+	workloads      Workloads
+	everest        Everest
+	secrets        Secrets
+	cleanupEngines map[string]engine.Engine
+	now            func() time.Time
+	newID          func() string
 
 	// createMu serializes creation so the one-migration-per-target check holds.
 	createMu sync.Mutex
@@ -43,11 +49,22 @@ type Service struct {
 	cache    map[string]observation
 }
 
-func NewService(registry *engine.Registry, store Store, workloads Workloads, everestAPI Everest, secrets Secrets) *Service {
-	return &Service{
+func NewService(
+	registry *engine.Registry,
+	store Store,
+	workloads Workloads,
+	everestAPI Everest,
+	secrets Secrets,
+	cleanupEngines ...engine.Engine,
+) *Service {
+	service := &Service{
 		registry: registry, store: store, workloads: workloads, everest: everestAPI, secrets: secrets,
-		now: time.Now, newID: randomID, cache: map[string]observation{},
+		cleanupEngines: map[string]engine.Engine{}, now: time.Now, newID: randomID, cache: map[string]observation{},
 	}
+	for _, cleanupEngine := range cleanupEngines {
+		service.cleanupEngines[cleanupEngine.ID()] = cleanupEngine
+	}
+	return service
 }
 
 func randomID() string {
@@ -129,6 +146,12 @@ func (s *Service) Create(ctx context.Context, token string, request CreateReques
 	}
 
 	id := s.newID()
+	targetProvisioner, provisionsTarget := registration.Engine.(engine.TargetCredentialProvisioner)
+	provisionsTarget = provisionsTarget && targetProvisioner.TargetCredentialsEnabled()
+	targetInstance := engine.TargetInstance{
+		Provider: target.Provider, Namespace: target.Namespace, Name: target.Name,
+	}
+	providerTargetConn := targetConn
 	prepared, err := registration.Engine.Prepare(engine.PrepareInput{
 		MigrationID: id, Source: sourceInfo, Target: targetInfo,
 		SourceConn: sourceConn, TargetConn: targetConn, Options: request.Options, Runner: registration.Runner,
@@ -148,16 +171,70 @@ func (s *Service) Create(ctx context.Context, token string, request CreateReques
 	if err != nil {
 		return View{}, err
 	}
+	cleanupTarget := func() error {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), targetIdentityCleanupTimeout)
+		defer cancel()
+		err := targetProvisioner.CleanupTargetConnection(cleanupCtx, id, targetInstance, providerTargetConn)
+		if err != nil {
+			log.Printf("migration %s: roll back target identity: %v", id, err)
+		}
+		return err
+	}
+	if provisionsTarget {
+		scopedTargetConn, provisionErr := targetProvisioner.ProvisionTargetConnection(
+			ctx, id, targetInstance, providerTargetConn,
+		)
+		if provisionErr != nil {
+			log.Printf("migration %s: provision target identity: %v", id, provisionErr)
+			if cleanupErr := cleanupTarget(); cleanupErr == nil {
+				if deleteErr := s.store.Delete(context.WithoutCancel(ctx), id); deleteErr != nil {
+					log.Printf("migration %s: roll back record: %v", id, deleteErr)
+				}
+			} else {
+				s.storeFailedIdentityObservation(id, "target identity provisioning may have partially succeeded")
+			}
+			return View{}, newError(KindUnavailable, "failed to provision a migration identity on the target")
+		}
+		targetConn = scopedTargetConn
+		prepared, err = registration.Engine.Prepare(engine.PrepareInput{
+			MigrationID: id, Source: sourceInfo, Target: targetInfo,
+			SourceConn: sourceConn, TargetConn: targetConn, Options: request.Options, Runner: registration.Runner,
+			BackupStorage: storage,
+		})
+		if err != nil {
+			if cleanupErr := cleanupTarget(); cleanupErr == nil {
+				_ = s.store.Delete(context.WithoutCancel(ctx), id)
+			} else {
+				s.storeFailedIdentityObservation(id, "target identity cleanup failed while preparing the worker")
+			}
+			return View{}, err
+		}
+	}
 	if err := s.workloads.Apply(ctx, record, prepared.Worker); err != nil {
 		log.Printf("migration %s: provision worker: %v", id, err)
-		if deleteErr := s.store.Delete(context.WithoutCancel(ctx), id); deleteErr != nil {
-			log.Printf("migration %s: roll back record: %v", id, deleteErr)
+		keepRecord := false
+		if provisionsTarget {
+			keepRecord = cleanupTarget() != nil
+		}
+		if keepRecord {
+			s.storeFailedIdentityObservation(id, "target identity cleanup failed after worker provisioning")
+		} else {
+			if deleteErr := s.store.Delete(context.WithoutCancel(ctx), id); deleteErr != nil {
+				log.Printf("migration %s: roll back record: %v", id, deleteErr)
+			}
 		}
 		return View{}, newError(KindUnavailable, "failed to provision the migration worker")
 	}
 	initial := observation{status: engine.Status{Phase: engine.PhaseProvisioning}, at: s.now().UTC()}
 	s.storeObservation(id, initial)
 	return newView(record, initial), nil
+}
+
+func (s *Service) storeFailedIdentityObservation(id, message string) {
+	s.storeObservation(id, observation{
+		status: engine.Status{Phase: engine.PhaseFailed, Error: message},
+		at:     s.now().UTC(),
+	})
 }
 
 func validateCreateRequest(request CreateRequest) error {
@@ -453,9 +530,23 @@ func (s *Service) Delete(ctx context.Context, token, id string, force bool) erro
 	if err := s.authorizeMutation(ctx, token, record); err != nil {
 		return hideForbidden(err)
 	}
+	teardownSucceeded := true
 	if !force {
 		if err := s.teardown(ctx, record); err != nil {
 			return err
+		}
+	} else if s.hasScopedTarget(record.Engine) {
+		if err := s.teardown(ctx, record); err != nil {
+			log.Printf("migration %s: force delete could not quiesce scoped target: %v", id, err)
+			teardownSucceeded = false
+		}
+	}
+	if teardownSucceeded {
+		if err := s.cleanupTargetConnection(ctx, token, record); err != nil {
+			if !force {
+				return err
+			}
+			log.Printf("migration %s: force delete without target identity cleanup: %v", id, err)
 		}
 	}
 	if err := s.store.Delete(ctx, id); err != nil {
@@ -467,16 +558,77 @@ func (s *Service) Delete(ctx context.Context, token, id string, force bool) erro
 	return nil
 }
 
-// teardown skips migrations that never started: their worker created nothing.
-func (s *Service) teardown(ctx context.Context, record Record) error {
-	if record.StartedAt == nil {
-		return nil
-	}
-	registration, ok := s.registry.Lookup(record.Engine)
+func (s *Service) cleanupTargetConnection(ctx context.Context, token string, record Record) error {
+	cleanupEngine, ok := s.cleanupEngine(record.Engine)
 	if !ok {
 		return nil
 	}
-	teardowner, ok := registration.Engine.Controller(s.workloads.BaseURL(record.ID, record.WorkerPort)).(engine.Teardowner)
+	provisioner, ok := cleanupEngine.(engine.TargetCredentialProvisioner)
+	if !ok || !provisioner.TargetCredentialsEnabled() {
+		return nil
+	}
+	_, targetConnection, err := s.resolveInstance(ctx, token, EndpointRequest{
+		Type:       EndpointInstance,
+		K8sCluster: record.Target.K8sCluster,
+		Namespace:  record.Target.Namespace,
+		Name:       record.Target.Name,
+	})
+	if err != nil {
+		return err
+	}
+	target := engine.TargetInstance{
+		Provider:  record.Target.Provider,
+		Namespace: record.Target.Namespace,
+		Name:      record.Target.Name,
+	}
+	if err := provisioner.CleanupTargetConnection(ctx, record.ID, target, targetConnection); err != nil {
+		log.Printf("migration %s: clean up target identity: %v", record.ID, err)
+		return newError(KindUnavailable, "could not remove the migration identity from the target")
+	}
+	return nil
+}
+
+func (s *Service) cleanupEngine(id string) (engine.Engine, bool) {
+	if registration, ok := s.registry.Lookup(id); ok {
+		return registration.Engine, true
+	}
+	cleanupEngine, ok := s.cleanupEngines[id]
+	return cleanupEngine, ok
+}
+
+func (s *Service) hasScopedTarget(id string) bool {
+	cleanupEngine, ok := s.cleanupEngine(id)
+	if !ok {
+		return false
+	}
+	_, ok = cleanupEngine.(engine.TargetCredentialProvisioner)
+	return ok && cleanupEngine.(engine.TargetCredentialProvisioner).TargetCredentialsEnabled()
+}
+
+// teardown skips workers for engines that neither started nor provisioned
+// target-scoped credentials.
+func (s *Service) teardown(ctx context.Context, record Record) error {
+	cleanupEngine, ok := s.cleanupEngine(record.Engine)
+	if !ok {
+		return nil
+	}
+	provisioner, hasScopedTarget := cleanupEngine.(engine.TargetCredentialProvisioner)
+	hasScopedTarget = hasScopedTarget && provisioner.TargetCredentialsEnabled()
+	if record.StartedAt == nil {
+		if !hasScopedTarget {
+			return nil
+		}
+		worker, err := s.workloads.Sync(ctx, record.ID)
+		switch {
+		case apierrors.IsNotFound(err):
+			return nil
+		case err != nil:
+			return err
+		case !worker.Ready:
+			return nil
+		}
+	}
+	teardowner, ok := cleanupEngine.Controller(s.workloads.BaseURL(record.ID, record.WorkerPort)).(engine.Teardowner)
 	if !ok {
 		return nil
 	}

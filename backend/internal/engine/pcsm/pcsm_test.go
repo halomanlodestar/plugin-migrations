@@ -128,6 +128,21 @@ func TestMongoURIOptionsAndCredentials(t *testing.T) {
 	}
 }
 
+func TestReplaceMongoCredentialsNormalizesDuplicatePort(t *testing.T) {
+	got, err := ReplaceMongoCredentials(
+		"mongodb://old:password@orders-rs0:27017:27017/admin?tls=true",
+		"oe-migration-mig-test",
+		"p@ss/word",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "mongodb://oe-migration-mig-test:p%40ss%2Fword@orders-rs0:27017/admin?tls=true"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestPrepare(t *testing.T) {
 	prepared, err := New().Prepare(prepareInput(`{"includeNamespaces":["shop.*"]}`))
 	if err != nil {
@@ -305,5 +320,51 @@ func TestControllerResumeFromFailure(t *testing.T) {
 		if last.path != "/resume" || last.body != wantBody {
 			t.Fatalf("state %s: got %s %s, want body %s", state, last.path, last.body, wantBody)
 		}
+	}
+}
+
+func TestControllerTeardownPausesActiveReplication(t *testing.T) {
+	controller, requests := fakePCSM(t, func(path string) (int, string) {
+		if path == "/status" {
+			return http.StatusOK, `{"ok":true,"state":"running","initialSync":{"completed":true,"cloneCompleted":true}}`
+		}
+		return http.StatusOK, `{"ok":true}`
+	})
+	teardowner, ok := controller.(engine.Teardowner)
+	if !ok {
+		t.Fatal("PCSM controller must teardown active replication")
+	}
+	if err := teardowner.Teardown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	last := (*requests)[len(*requests)-1]
+	if last.path != "/pause" {
+		t.Fatalf("teardown called %s, want /pause", last.path)
+	}
+}
+
+func TestControllerTeardownLeavesInactiveStatesAlone(t *testing.T) {
+	for _, state := range []string{"idle", "paused", "failed", "finalized"} {
+		t.Run(state, func(t *testing.T) {
+			controller, requests := fakePCSM(t, func(path string) (int, string) {
+				return http.StatusOK, `{"ok":true,"state":"` + state + `"}`
+			})
+			if err := controller.(engine.Teardowner).Teardown(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(*requests) != 1 || (*requests)[0].path != "/status" {
+				t.Fatalf("requests = %+v", *requests)
+			}
+		})
+	}
+}
+
+func TestControllerTeardownRejectsFinalizingState(t *testing.T) {
+	controller, _ := fakePCSM(t, func(string) (int, string) {
+		return http.StatusOK, `{"ok":true,"state":"finalizing"}`
+	})
+	err := controller.(engine.Teardowner).Teardown(context.Background())
+	if engine.KindOf(err) != engine.KindUnavailable {
+		t.Fatalf("teardown error = %v", err)
 	}
 }

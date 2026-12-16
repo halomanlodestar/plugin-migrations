@@ -4,6 +4,7 @@
 package pcsm
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -32,11 +33,20 @@ const (
 var targetProviders = []string{"percona-server-mongodb"}
 
 type Engine struct {
-	httpClient *http.Client
+	httpClient  *http.Client
+	targetUsers TargetUserManager
 }
 
 func New() engine.Engine {
 	return &Engine{httpClient: &http.Client{Timeout: controlTimeout}}
+}
+
+// NewWithTargetUsers enables automatic, migration-scoped target identities.
+func NewWithTargetUsers(targetUsers TargetUserManager) engine.Engine {
+	return &Engine{
+		httpClient:  &http.Client{Timeout: controlTimeout},
+		targetUsers: targetUsers,
+	}
 }
 
 func (e *Engine) ID() string { return ID }
@@ -54,6 +64,34 @@ func (e *Engine) Describe() engine.Descriptor {
 
 func (e *Engine) Supports(source, target engine.EndpointInfo) bool {
 	return source.DatabaseType == databaseTypeMongoDB && target.DatabaseType == databaseTypeMongoDB
+}
+
+func (e *Engine) TargetCredentialsEnabled() bool {
+	return e.targetUsers != nil
+}
+
+func (e *Engine) ProvisionTargetConnection(
+	ctx context.Context,
+	migrationID string,
+	target engine.TargetInstance,
+	connection engine.Connection,
+) (engine.Connection, error) {
+	if e.targetUsers == nil {
+		return connection, nil
+	}
+	return e.targetUsers.Provision(ctx, migrationID, target, connection)
+}
+
+func (e *Engine) CleanupTargetConnection(
+	ctx context.Context,
+	migrationID string,
+	target engine.TargetInstance,
+	connection engine.Connection,
+) error {
+	if e.targetUsers == nil {
+		return nil
+	}
+	return e.targetUsers.Cleanup(ctx, migrationID, target, connection)
 }
 
 func (e *Engine) Prepare(input engine.PrepareInput) (engine.Prepared, error) {

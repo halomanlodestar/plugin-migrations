@@ -75,6 +75,21 @@ func (c *controller) Cutover(ctx context.Context) error {
 	return c.action(ctx, "/finalize", nil)
 }
 
+func (c *controller) Teardown(ctx context.Context) error {
+	status, err := c.Status(ctx)
+	if err != nil {
+		return err
+	}
+	switch status.Phase {
+	case engine.PhaseFullLoad, engine.PhaseCatchingUp, engine.PhaseReplicating:
+		return c.Pause(ctx)
+	case engine.PhaseFinalizing:
+		return &engine.Error{Kind: engine.KindUnavailable, Message: "PCSM is finalizing; retry deletion after cutover completes"}
+	default:
+		return nil
+	}
+}
+
 func (c *controller) Status(ctx context.Context) (engine.Status, error) {
 	var response statusResponse
 	if err := c.do(ctx, http.MethodGet, "/status", nil, &response); err != nil {
