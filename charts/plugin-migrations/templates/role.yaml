@@ -10,10 +10,10 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["create", "get", "list", "update", "delete"]
-  # Worker objects, created once per migration and owned by its record.
+  # Worker objects, checked for ownership before cleanup of a completed PCSM worker.
   - apiGroups: [""]
     resources: ["secrets", "services"]
-    verbs: ["create"]
+    verbs: ["create", "get", "delete"]
   # Volumes of engines whose workers keep data on disk (tidb-dm).
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]

@@ -178,7 +178,7 @@ func TestCompletionSaveFailureNeverCachesFinalHistory(t *testing.T) {
 	h.service.store = updateInterceptStore{Store: h.store, update: func(context.Context, Record) (Record, error) {
 		return Record{}, errors.New("storage unavailable")
 	}}
-	h.workloads.deleteDeployment = func(context.Context, Record) error {
+	h.workloads.retire = func(context.Context, Record) error {
 		t.Fatal("reconciliation attempted to delete a worker with an unsaved completion")
 		return nil
 	}
@@ -272,7 +272,7 @@ func TestInvalidCompletionStaysVisibleWithoutWorkerAccess(t *testing.T) {
 	if _, err := h.store.Update(ctx, record); err != nil {
 		t.Fatal(err)
 	}
-	h.workloads.deleteDeployment = func(context.Context, Record) error {
+	h.workloads.retire = func(context.Context, Record) error {
 		t.Fatal("invalid completion triggered worker deletion")
 		return nil
 	}
@@ -304,7 +304,7 @@ func TestReconcileRetiresWorkerAndRetriesWithoutLosingCompletion(t *testing.T) {
 	h.service.Reconcile(ctx)
 
 	attempts := 0
-	h.workloads.deleteDeployment = func(ctx context.Context, record Record) error {
+	h.workloads.retire = func(ctx context.Context, record Record) error {
 		attempts++
 		saved, err := h.store.Get(ctx, record.ID)
 		if err != nil || saved.Completion == nil || !reflect.DeepEqual(saved.Completion, record.Completion) {
@@ -347,7 +347,7 @@ func TestCompletedNonPCSMWorkerRemainsAvailableForTeardown(t *testing.T) {
 	}
 	h.service.Reconcile(ctx)
 	h.controller.status = completedObservation().status
-	h.workloads.deleteDeployment = func(context.Context, Record) error {
+	h.workloads.retire = func(context.Context, Record) error {
 		t.Fatal("reconciliation tried to retire a non-PCSM worker")
 		return nil
 	}

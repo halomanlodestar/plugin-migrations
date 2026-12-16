@@ -261,9 +261,9 @@ data:
 ```
 
 The ConfigMap **owns** (through `ownerReferences`) the migration's Secret
-(source/target URIs and CAs), Deployment (worker) and Service, and the
-worker's PersistentVolumeClaim when the engine asks for a volume (`tidb-dm`). Deleting the
-record deletes the whole migration through Kubernetes garbage collection.
+(source/target URIs and CAs), Deployment (worker), Service, and any bootstrap
+Job or PersistentVolumeClaim. Deleting the record garbage-collects these
+resources.
 Updates use `resourceVersion` optimistic concurrency.
 
 Records also support an optional `completion` snapshot containing `message`,
@@ -291,9 +291,10 @@ The response explains that the command was accepted and the result needs to
 be refreshed.
 
 Once a PCSM result is saved, the reconciler requests cascading deletion of the
-worker Deployment and retries if the request fails. The ConfigMap owns the
-other migration resources until the user deletes the record. For other
-engines, deleting the migration stops the worker after its engine cleanup.
+worker Deployment. It removes the worker's Secret and Service after the
+migration's workloads have stopped and retries failed deletions. The bootstrap
+Job stays with the ConfigMap for inspection. For other engines, deleting the
+migration stops the worker after its engine cleanup.
 A completed PCSM record can stay in history when another PCSM migration starts
 against the same target. During replication, PCSM keeps durable checkpoints in
 the target cluster and can resume after a restart.
@@ -337,7 +338,8 @@ it later (for GitOps) without changing the domain service.
    Deployment is available and get the worker status. If the record was never
    started and the worker reports `idle`, call `Start(options)` and stamp
    `startedAt`. The migration therefore starts even when the browser is closed.
-   Persist an observed completed result, then delete the Deployment for PCSM.
+   Persist an observed completed result, then retire the PCSM worker and its
+   Secret and Service.
    Records with a saved result no longer query or synchronize their worker for
    status.
 3. **Act** (`pause`/`resume`/`cutover`): check the caller's access, check the

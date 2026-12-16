@@ -56,8 +56,9 @@ survive backend restarts and upgrades. Completed results are saved in those
 records and remain readable after a backend restart without querying the
 worker; active progress is refreshed from workers. The details view shows
 **Completion recorded**, the time the backend first observed the saved result.
-The backend deletes a PCSM worker Deployment after saving completion. For other
-engines, deleting the migration removes its worker. Worker progress is
+The backend deletes a PCSM worker Deployment after saving completion, then
+removes its Secret and Service once the worker shuts down. For other engines,
+deleting the migration removes its worker. Worker progress is
 checkpointed by the engine itself (PCSM stores checkpoints in the target cluster; PostgreSQL keeps
 the replication state in the target's subscription and the source's slot;
 MySQL and MariaDB keep it in the target's replication channel and GTID

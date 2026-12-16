@@ -57,8 +57,8 @@ func (s *Service) reconcileRecord(ctx context.Context, id string) {
 	if err != nil {
 		observed = observation{status: engine.Status{Phase: engine.PhaseUnknown, Error: "The migration result could not be refreshed"}, at: s.now().UTC()}
 	} else if record.Engine == pcsm.ID && observed.status.Phase == engine.PhaseCompleted {
-		if err := s.workloads.DeleteDeployment(ctx, record); err != nil {
-			log.Printf("migration %s: retire worker Deployment: %v", id, err)
+		if err := s.workloads.Retire(ctx, record); err != nil {
+			log.Printf("migration %s: retire worker: %v", id, err)
 		}
 	}
 

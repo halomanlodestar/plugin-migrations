@@ -384,13 +384,13 @@ func TestDeleteWorkerDeployment(t *testing.T) {
 	workloads := NewWorkloads(client, testNamespace, WorkerConfig{})
 	stale := stored
 	stale.UID = "old-record-uid"
-	if err := workloads.DeleteDeployment(ctx, stale); err == nil {
+	if err := workloads.Retire(ctx, stale); err == nil {
 		t.Fatal("accepted deletion with a stale record UID")
 	}
 
 	client.ClearActions()
 	for range 2 {
-		if err := workloads.DeleteDeployment(ctx, stored); err != nil {
+		if err := workloads.Retire(ctx, stored); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -414,6 +414,136 @@ func TestDeleteWorkerDeployment(t *testing.T) {
 	}
 	if deletes != 1 {
 		t.Fatalf("Deployment deletes = %d, want 1", deletes)
+	}
+}
+
+func TestRetireWorkerConnectionsWaitsForShutdownAndRetries(t *testing.T) {
+	ctx := context.Background()
+	record := testRecord()
+	record.UID = "record-uid"
+	owner := metav1.OwnerReference{
+		APIVersion: "v1", Kind: "ConfigMap", Name: record.ID, UID: "record-uid", Controller: ptr.To(true),
+	}
+	meta := metav1.ObjectMeta{Name: record.ID, Namespace: testNamespace, OwnerReferences: []metav1.OwnerReference{owner}}
+	secret := &corev1.Secret{ObjectMeta: meta}
+	secret.UID = "secret-uid"
+	service := &corev1.Service{ObjectMeta: meta}
+	service.UID = "service-uid"
+
+	oldLabels := workerLabels(record, "migration-worker")
+	replicaSet := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "old-worker", Namespace: testNamespace, Labels: oldLabels}}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "old-worker", Namespace: testNamespace, Labels: oldLabels, DeletionTimestamp: ptr.To(metav1.Now())},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	newRecord := record
+	newRecord.ID = "mig-new"
+	newWorker := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "new-worker", Namespace: testNamespace, Labels: workerLabels(newRecord, "migration-worker")},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	bootstrap := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: record.ID + bootstrapSuffix, Namespace: testNamespace, Labels: workerLabels(record, "migration-bootstrap")},
+		Status:     batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}},
+	}
+	client := fake.NewSimpleClientset(secret, service, replicaSet, pod, newWorker, bootstrap)
+	workloads := NewWorkloads(client, testNamespace, WorkerConfig{})
+
+	retire := func() {
+		t.Helper()
+		if err := workloads.Retire(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkConnections := func() {
+		t.Helper()
+		if _, err := client.CoreV1().Secrets(testNamespace).Get(ctx, record.ID, metav1.GetOptions{}); err != nil {
+			t.Fatalf("Secret during shutdown: %v", err)
+		}
+		if _, err := client.CoreV1().Services(testNamespace).Get(ctx, record.ID, metav1.GetOptions{}); err != nil {
+			t.Fatalf("Service during shutdown: %v", err)
+		}
+	}
+	retire()
+	checkConnections()
+	if err := client.AppsV1().ReplicaSets(testNamespace).Delete(ctx, replicaSet.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	retire()
+	checkConnections()
+	if err := client.CoreV1().Pods(testNamespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	temporaryErr := errors.New("temporary Secret deletion failure")
+	secretAttempts := 0
+	client.PrependReactor("delete", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		secretAttempts++
+		if secretAttempts == 1 {
+			return true, nil, temporaryErr
+		}
+		return false, nil, nil
+	})
+	if err := workloads.Retire(ctx, record); !errors.Is(err, temporaryErr) {
+		t.Fatalf("first cleanup = %v, want %v", err, temporaryErr)
+	}
+	if _, err := client.CoreV1().Secrets(testNamespace).Get(ctx, record.ID, metav1.GetOptions{}); err != nil {
+		t.Fatalf("Secret should still exist for retry: %v", err)
+	}
+	if _, err := client.CoreV1().Services(testNamespace).Get(ctx, record.ID, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("Service should be removed despite the Secret error: %v", err)
+	}
+
+	retire()
+	retire()
+	if _, err := client.CoreV1().Secrets(testNamespace).Get(ctx, record.ID, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("Secret should be removed on retry: %v", err)
+	}
+	if _, err := client.BatchV1().Jobs(testNamespace).Get(ctx, bootstrap.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("completed bootstrap Job should remain: %v", err)
+	}
+	if _, err := client.CoreV1().Pods(testNamespace).Get(ctx, newWorker.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("new migration worker should remain: %v", err)
+	}
+
+	serviceAttempts := 0
+	for _, action := range client.Actions() {
+		switch {
+		case action.Matches("delete", "secrets"):
+			options := action.(k8stesting.DeleteAction).GetDeleteOptions()
+			if options.Preconditions == nil || ptr.Deref(options.Preconditions.UID, "") != secret.UID {
+				t.Fatalf("Secret delete preconditions = %+v", options.Preconditions)
+			}
+		case action.Matches("delete", "services"):
+			serviceAttempts++
+			options := action.(k8stesting.DeleteAction).GetDeleteOptions()
+			if options.Preconditions == nil || ptr.Deref(options.Preconditions.UID, "") != service.UID {
+				t.Fatalf("Service delete preconditions = %+v", options.Preconditions)
+			}
+		}
+	}
+	if secretAttempts != 2 || serviceAttempts != 1 {
+		t.Fatalf("delete attempts: Secret = %d, Service = %d", secretAttempts, serviceAttempts)
+	}
+}
+
+func TestRetireWorkerConnectionsChecksOwnership(t *testing.T) {
+	ctx := context.Background()
+	record := testRecord()
+	record.UID = "record-uid"
+	meta := metav1.ObjectMeta{Name: record.ID, Namespace: testNamespace, OwnerReferences: []metav1.OwnerReference{
+		{APIVersion: "v1", Kind: "ConfigMap", Name: record.ID, UID: "different-uid", Controller: ptr.To(true)},
+	}}
+	client := fake.NewSimpleClientset(&corev1.Secret{ObjectMeta: meta}, &corev1.Service{ObjectMeta: meta})
+	workloads := NewWorkloads(client, testNamespace, WorkerConfig{})
+
+	if err := workloads.Retire(ctx, record); err == nil {
+		t.Fatal("accepted retirement of a Secret and Service owned by another record")
+	}
+	for _, action := range client.Actions() {
+		if action.Matches("delete", "secrets") || action.Matches("delete", "services") {
+			t.Fatalf("attempted to delete an unrelated %s", action.GetResource().Resource)
+		}
 	}
 }
 

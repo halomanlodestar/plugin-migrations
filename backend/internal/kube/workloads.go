@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -299,43 +300,105 @@ func (w *Workloads) Sync(ctx context.Context, id string) (migration.WorkerState,
 	return migration.WorkerState{Message: "Waiting for the migration worker to become available"}, nil
 }
 
-// DeleteDeployment stops the worker by deleting its Deployment and dependents.
-// The record and its other owned resources remain available as history.
-func (w *Workloads) DeleteDeployment(ctx context.Context, record migration.Record) error {
+// Retire stops a completed worker before deleting its connection Secret and Service.
+// The reconciler retries while any of the migration's workloads are still running.
+func (w *Workloads) Retire(ctx context.Context, record migration.Record) error {
 	deployments := w.client.AppsV1().Deployments(w.namespace)
-	deployment, err := deployments.Get(ctx, record.ID, metav1.GetOptions{})
+	deployment, err := getWorkerResource(ctx, record.ID, "Deployment", deployments.Get)
+
+	if err != nil {
+		return err
+	}
+
+	if deployment != nil {
+		return deleteWorkerResource(ctx, record, "Deployment", deployment, deployments.Delete,
+			metav1.DeleteOptions{PropagationPolicy: ptr.To(metav1.DeletePropagationForeground)})
+	}
+
+	secrets := w.client.CoreV1().Secrets(w.namespace)
+	secret, err := getWorkerResource(ctx, record.ID, "Secret", secrets.Get)
+
+	if err != nil {
+		return err
+	}
+
+	services := w.client.CoreV1().Services(w.namespace)
+	service, err := getWorkerResource(ctx, record.ID, "Service", services.Get)
+
+	if err != nil || (secret == nil && service == nil) {
+		return err
+	}
+
+	running, err := w.hasWorkloads(ctx, labels.Set{labelManagedBy: managedByValue, labelID: record.ID})
+
+	if err != nil || running {
+		return err
+	}
+
+	return errors.Join(
+		deleteWorkerResource(ctx, record, "Secret", secret, secrets.Delete, metav1.DeleteOptions{}),
+		deleteWorkerResource(ctx, record, "Service", service, services.Delete, metav1.DeleteOptions{}),
+	)
+}
+
+func getWorkerResource[T metav1.Object](
+	ctx context.Context, name, kind string,
+	get func(context.Context, string, metav1.GetOptions) (T, error),
+) (metav1.Object, error) {
+	object, err := get(ctx, name, metav1.GetOptions{})
+
 	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("get worker %s: %w", kind, err)
+	}
+
+	return object, nil
+}
+
+func deleteWorkerResource(
+	ctx context.Context, record migration.Record, kind string, object metav1.Object,
+	deleteResource func(context.Context, string, metav1.DeleteOptions) error, options metav1.DeleteOptions,
+) error {
+
+	if object == nil {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("get worker Deployment: %w", err)
-	}
-	owner := metav1.GetControllerOf(deployment)
+
+	owner := metav1.GetControllerOf(object)
+
 	if owner == nil || owner.APIVersion != "v1" || owner.Kind != "ConfigMap" ||
 		owner.Name != record.ID || string(owner.UID) != record.UID {
-		return fmt.Errorf("worker Deployment %s is not owned by the migration record", record.ID)
+		return fmt.Errorf("worker %s %s is not owned by the migration record", kind, record.ID)
 	}
-	if deployment.DeletionTimestamp != nil {
+
+	if object.GetDeletionTimestamp() != nil {
 		return nil
 	}
-	err = deployments.Delete(ctx, deployment.Name, metav1.DeleteOptions{
-		PropagationPolicy: ptr.To(metav1.DeletePropagationForeground),
-		Preconditions:     &metav1.Preconditions{UID: &deployment.UID},
-	})
+
+	options.Preconditions = &metav1.Preconditions{UID: ptr.To(object.GetUID())}
+	err := deleteResource(ctx, object.GetName(), options)
+
 	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete worker Deployment: %w", err)
+		return fmt.Errorf("delete worker %s: %w", kind, err)
 	}
+
 	return nil
 }
 
 // TargetHasWorkloads reports whether a prior migration can still run a worker
 // or bootstrap pod against the target, including during garbage collection.
 func (w *Workloads) TargetHasWorkloads(ctx context.Context, target everest.InstanceRef) (bool, error) {
-	selector := labels.SelectorFromSet(labels.Set{
+	return w.hasWorkloads(ctx, labels.Set{
 		labelManagedBy: managedByValue,
 		labelTarget:    targetLabelValue(target.K8sCluster, target.Namespace, target.Name),
 	})
-	options := metav1.ListOptions{LabelSelector: selector.String()}
+}
+
+func (w *Workloads) hasWorkloads(ctx context.Context, selector labels.Set) (bool, error) {
+	options := metav1.ListOptions{LabelSelector: labels.SelectorFromSet(selector).String()}
 	// Check controllers before their Pods so a gap between Pods cannot
 	// release a target while a controller can still create a replacement.
 	deployments, err := w.client.AppsV1().Deployments(w.namespace).List(ctx, options)
